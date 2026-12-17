@@ -27,3 +27,7 @@ To deploy you can simply use the `docker-compose.yml` file.
 
 ## Contributing
 Pull requests are welcome. For major changes, please open an issue first to discuss what you would like to change.
+
+## Database
+
+Set `DATABASE_URL` to either SQLite (`sqlite://db/db.db`) or PostgreSQL (`postgres://user:pass@host:5432/dbname`). Migrations run automatically on startup.

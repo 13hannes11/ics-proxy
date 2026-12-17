@@ -1,7 +1,7 @@
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
-use actix_web::{error, web, App, Error, HttpRequest, HttpResponse, HttpServer, Responder, Result};
-use sqlx::{Pool, Sqlite, SqlitePool};
+use actix_web::{App, Error, HttpRequest, HttpResponse, HttpServer, Responder, Result, error, web};
+use sqlx::{Any, AnyPool, Pool};
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 use tera::Tera;
@@ -24,7 +24,7 @@ struct Config {
     root: String,
 }
 
-async fn make_ics_request(req: HttpRequest, db_pool: web::Data<Pool<Sqlite>>) -> impl Responder {
+async fn make_ics_request(req: HttpRequest, db_pool: web::Data<Pool<Any>>) -> impl Responder {
     let id = req.match_info().get("id").unwrap_or("");
     let now = <SystemTime as Into<DateTime<Utc>>>::into(SystemTime::now()).to_rfc3339();
     println!("{now} serving ics request");
@@ -68,7 +68,7 @@ fn error_page(
 async fn edit_page(
     tmpl: web::Data<tera::Tera>,
     query: web::Query<HashMap<String, String>>,
-    db_pool: web::Data<Pool<Sqlite>>,
+    db_pool: web::Data<Pool<Any>>,
     conf: web::Data<Config>,
 ) -> Result<HttpResponse, Error> {
     let now = <SystemTime as Into<DateTime<Utc>>>::into(SystemTime::now()).to_rfc3339();
@@ -151,7 +151,7 @@ fn redirect_to_index_page(
 async fn delete_process(
     tmpl: web::Data<tera::Tera>,
     query: web::Query<HashMap<String, String>>,
-    db_pool: web::Data<Pool<Sqlite>>,
+    db_pool: web::Data<Pool<Any>>,
 ) -> Result<HttpResponse, Error> {
     if let Some(uuid_str) = query.get("uuid") {
         match Uuid::parse_str(uuid_str) {
@@ -185,7 +185,7 @@ async fn delete_process(
 async fn edit_process(
     tmpl: web::Data<tera::Tera>,
     query: web::Query<HashMap<String, String>>,
-    db_pool: web::Data<Pool<Sqlite>>,
+    db_pool: web::Data<Pool<Any>>,
     config: web::Data<Config>,
 ) -> Result<HttpResponse, Error> {
     // TODO: implement handling
@@ -252,7 +252,7 @@ async fn edit_process(
 async fn index_process(
     tmpl: web::Data<tera::Tera>,
     query: web::Query<HashMap<String, String>>,
-    db_pool: web::Data<Pool<Sqlite>>,
+    db_pool: web::Data<Pool<Any>>,
     config: web::Data<Config>,
 ) -> Result<HttpResponse, Error> {
     if query.get("create").is_some() {
@@ -411,7 +411,8 @@ async fn main() -> std::io::Result<()> {
         root: format!("{}://{}", protocol, base_url),
     };
 
-    let db_pool = SqlitePool::connect(&database_url)
+    sqlx::any::install_default_drivers();
+    let db_pool = AnyPool::connect(&database_url)
         .await
         .expect("could not create db pool");
 
@@ -440,7 +441,7 @@ async fn main() -> std::io::Result<()> {
     .await
 }
 
-async fn run_periodic_cleanup(pool: Pool<Sqlite>) {
+async fn run_periodic_cleanup(pool: Pool<Any>) {
     let mut interval = time::interval(Duration::from_secs(3600));
 
     loop {
@@ -461,10 +462,12 @@ async fn run_periodic_cleanup(pool: Pool<Sqlite>) {
 mod tests {
     use super::*;
     use actix_web::{test, web};
-    use sqlx::SqlitePool;
 
-    async fn setup_test_db() -> Pool<Sqlite> {
-        let pool = SqlitePool::connect("sqlite::memory:")
+    async fn setup_test_db() -> Pool<Any> {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
             .await
             .expect("Failed to create test database");
 
