@@ -1,7 +1,7 @@
 use actix_web::http::StatusCode;
 use actix_web::web::Data;
-use actix_web::{error, web, App, Error, HttpRequest, HttpResponse, HttpServer, Responder, Result};
-use sqlx::{Pool, Sqlite, SqlitePool};
+use actix_web::{App, Error, HttpRequest, HttpResponse, HttpServer, Responder, Result, error, web};
+use sqlx::{Any, AnyPool, Pool};
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 use tera::Tera;
@@ -24,7 +24,7 @@ struct Config {
     root: String,
 }
 
-async fn make_ics_request(req: HttpRequest, db_pool: web::Data<Pool<Sqlite>>) -> impl Responder {
+async fn make_ics_request(req: HttpRequest, db_pool: web::Data<Pool<Any>>) -> impl Responder {
     let id = req.match_info().get("id").unwrap_or("");
     let now = <SystemTime as Into<DateTime<Utc>>>::into(SystemTime::now()).to_rfc3339();
     println!("{now} serving ics request");
@@ -68,7 +68,7 @@ fn error_page(
 async fn edit_page(
     tmpl: web::Data<tera::Tera>,
     query: web::Query<HashMap<String, String>>,
-    db_pool: web::Data<Pool<Sqlite>>,
+    db_pool: web::Data<Pool<Any>>,
     conf: web::Data<Config>,
 ) -> Result<HttpResponse, Error> {
     let now = <SystemTime as Into<DateTime<Utc>>>::into(SystemTime::now()).to_rfc3339();
@@ -151,7 +151,7 @@ fn redirect_to_index_page(
 async fn delete_process(
     tmpl: web::Data<tera::Tera>,
     query: web::Query<HashMap<String, String>>,
-    db_pool: web::Data<Pool<Sqlite>>,
+    db_pool: web::Data<Pool<Any>>,
 ) -> Result<HttpResponse, Error> {
     if let Some(uuid_str) = query.get("uuid") {
         match Uuid::parse_str(uuid_str) {
@@ -185,7 +185,7 @@ async fn delete_process(
 async fn edit_process(
     tmpl: web::Data<tera::Tera>,
     query: web::Query<HashMap<String, String>>,
-    db_pool: web::Data<Pool<Sqlite>>,
+    db_pool: web::Data<Pool<Any>>,
     config: web::Data<Config>,
 ) -> Result<HttpResponse, Error> {
     // TODO: implement handling
@@ -252,7 +252,7 @@ async fn edit_process(
 async fn index_process(
     tmpl: web::Data<tera::Tera>,
     query: web::Query<HashMap<String, String>>,
-    db_pool: web::Data<Pool<Sqlite>>,
+    db_pool: web::Data<Pool<Any>>,
     config: web::Data<Config>,
 ) -> Result<HttpResponse, Error> {
     if query.get("create").is_some() {
@@ -411,7 +411,8 @@ async fn main() -> std::io::Result<()> {
         root: format!("{}://{}", protocol, base_url),
     };
 
-    let db_pool = SqlitePool::connect(&database_url)
+    sqlx::any::install_default_drivers();
+    let db_pool = AnyPool::connect(&database_url)
         .await
         .expect("could not create db pool");
 
@@ -440,7 +441,7 @@ async fn main() -> std::io::Result<()> {
     .await
 }
 
-async fn run_periodic_cleanup(pool: Pool<Sqlite>) {
+async fn run_periodic_cleanup(pool: Pool<Any>) {
     let mut interval = time::interval(Duration::from_secs(3600));
 
     loop {
@@ -461,268 +462,357 @@ async fn run_periodic_cleanup(pool: Pool<Sqlite>) {
 mod tests {
     use super::*;
     use actix_web::{test, web};
-    use sqlx::SqlitePool;
+    use testcontainers_modules::{postgres::Postgres, testcontainers::runners::AsyncRunner};
 
-    async fn setup_test_db() -> Pool<Sqlite> {
-        let pool = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("Failed to create test database");
-
+    async fn migrated(pool: Pool<Any>) -> Pool<Any> {
         sqlx::migrate!("./migrations")
             .run(&pool)
             .await
             .expect("Failed to run migrations");
-
         pool
     }
 
-    #[actix_web::test]
-    async fn test_make_ics_request_destination_does_not_exist() {
-        let pool = setup_test_db().await;
+    type TestDatabase = (Pool<Any>, Option<PostgresServer>);
 
-        let test_uuid = Uuid::new_v4().to_string();
-        let test_link = Link {
-            uuid: test_uuid.clone(),
-            destination: "http://calendar.example/calendar.ics".to_string(),
+    async fn setup_sqlite() -> Option<TestDatabase> {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("Failed to create test database");
+        Some((migrated(pool).await, None))
+    }
+
+    struct PostgresServer {
+        _container: testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
+        url: String,
+    }
+
+    async fn postgres_server() -> PostgresServer {
+        let container = Postgres::default()
+            .start()
+            .await
+            .expect("Failed to start postgres container");
+        let host = container
+            .get_host()
+            .await
+            .expect("Failed to get postgres host");
+        let port = container
+            .get_host_port_ipv4(5432)
+            .await
+            .expect("Failed to get postgres port");
+        let url = format!("postgres://postgres:postgres@{host}:{port}");
+        PostgresServer {
+            _container: container,
+            url,
+        }
+    }
+
+    // Each test gets its own database so tests stay isolated.
+    async fn setup_postgres() -> Option<TestDatabase> {
+        if std::env::var("SKIP_POSTGRES_TESTS").as_deref() == Ok("1") {
+            eprintln!("SKIPPING postgres test: SKIP_POSTGRES_TESTS=1");
+            return None;
+        }
+        sqlx::any::install_default_drivers();
+        let server = postgres_server().await;
+        let db = format!("test_{}", Uuid::new_v4().simple());
+        let admin = AnyPool::connect(&format!("{}/postgres", server.url))
+            .await
+            .expect("Failed to connect to postgres");
+        sqlx::query(&format!("CREATE DATABASE {db}"))
+            .execute(&admin)
+            .await
+            .expect("Failed to create test database");
+        let pool = AnyPool::connect(&format!("{}/{db}", server.url))
+            .await
+            .expect("Failed to connect to test database");
+        Some((migrated(pool).await, Some(server)))
+    }
+
+    macro_rules! backend_tests {
+        ($name:ident, $setup:ident) => {
+            mod $name {
+                use super::*;
+
+                async fn setup_test_db() -> Option<TestDatabase> {
+                    $setup().await
+                }
+
+                #[actix_web::test]
+                async fn test_make_ics_request_destination_does_not_exist() {
+                    let Some((pool, _container)) = setup_test_db().await else {
+                        return;
+                    };
+
+                    let test_uuid = Uuid::new_v4().to_string();
+                    let test_link = Link {
+                        uuid: test_uuid.clone(),
+                        destination: "http://calendar.example/calendar.ics".to_string(),
+                    };
+
+                    Link::create(test_link, web::Data::new(pool.clone()))
+                        .await
+                        .expect("Failed to create test link");
+
+                    let app = test::init_service(
+                        App::new()
+                            .app_data(web::Data::new(pool.clone()))
+                            .configure(attach_routes),
+                    )
+                    .await;
+
+                    let req = test::TestRequest::get()
+                        .uri(&format!("/{}/events.ics", test_uuid))
+                        .to_request();
+
+                    let resp = test::call_service(&app, req).await;
+                    assert!(resp.status().is_server_error());
+                }
+
+                #[actix_web::test]
+                async fn test_edit_page() {
+                    let Some((pool, _container)) = setup_test_db().await else {
+                        return;
+                    };
+                    let test_uuid = Uuid::new_v4();
+                    let destination = "http://calendar.example/".to_string();
+                    let test_link = Link {
+                        uuid: test_uuid.to_string(),
+                        destination: destination.clone(),
+                    };
+
+                    Link::create(test_link, web::Data::new(pool.clone()))
+                        .await
+                        .expect("Failed to create test link");
+
+                    let app = test::init_service(
+                        App::new()
+                            .app_data(web::Data::new(pool.clone()))
+                            .configure(attach_templates)
+                            .configure(attach_routes)
+                            .app_data(web::Data::new(Config {
+                                root: "http://localhost:8080".to_string(),
+                            })),
+                    )
+                    .await;
+
+                    let req = test::TestRequest::get()
+                        .uri(&format!("/edit?uuid={}", test_uuid))
+                        .to_request();
+
+                    let resp = test::call_service(&app, req).await;
+                    assert!(resp.status().is_success());
+                    let body = test::read_body(resp).await;
+                    let body_content = String::from_utf8(body.to_vec()).unwrap();
+                    let encoded_destination_url = html_escape::encode_safe(destination.as_str());
+                    assert!(body_content.contains(encoded_destination_url.to_string().as_str()));
+                }
+
+                #[actix_web::test]
+                async fn test_index_process_create() {
+                    let Some((pool, _container)) = setup_test_db().await else {
+                        return;
+                    };
+
+                    let app = test::init_service(
+                        App::new()
+                            .app_data(web::Data::new(pool.clone()))
+                            .configure(attach_routes)
+                            .configure(attach_templates)
+                            .app_data(web::Data::new(Config {
+                                root: "http://localhost:8080".to_string(),
+                            })),
+                    )
+                    .await;
+
+                    let req = test::TestRequest::get()
+                        .uri("/index_process?create=1&link=https://example.com/calendar.ics")
+                        .to_request();
+
+                    let resp = test::call_service(&app, req).await;
+                    assert!(resp.status().is_success());
+                }
+
+                #[actix_web::test]
+                async fn test_edit_process() {
+                    let Some((pool, _container)) = setup_test_db().await else {
+                        return;
+                    };
+                    let test_uuid = Uuid::new_v4();
+                    let test_link = Link {
+                        uuid: test_uuid.to_string(),
+                        destination: "https://example.com/calendar.ics".to_string(),
+                    };
+
+                    Link::create(test_link, web::Data::new(pool.clone()))
+                        .await
+                        .expect("Failed to create test link");
+
+                    let app = test::init_service(
+                        App::new()
+                            .app_data(web::Data::new(pool.clone()))
+                            .configure(attach_routes)
+                            .configure(attach_templates)
+                            .app_data(web::Data::new(Config {
+                                root: "http://localhost:8080".to_string(),
+                            })),
+                    )
+                    .await;
+
+                    let req = test::TestRequest::get()
+                        .uri(&format!(
+                            "/edit_process?uuid={}&link=https://example.com/new.ics",
+                            test_uuid
+                        ))
+                        .to_request();
+
+                    let resp = test::call_service(&app, req).await;
+                    assert!(resp.status().is_success());
+                }
+
+                #[actix_web::test]
+                async fn test_edit_missing_uuid() {
+                    let Some((pool, _container)) = setup_test_db().await else {
+                        return;
+                    };
+                    let test_uuid = Uuid::new_v4();
+
+                    let app = test::init_service(
+                        App::new()
+                            .app_data(web::Data::new(pool.clone()))
+                            .configure(attach_routes)
+                            .configure(attach_templates)
+                            .app_data(web::Data::new(Config {
+                                root: "http://localhost:8080".to_string(),
+                            })),
+                    )
+                    .await;
+
+                    let req = test::TestRequest::get()
+                        .uri(&format!("/edit?uuid={}", test_uuid))
+                        .to_request();
+
+                    let resp = test::call_service(&app, req).await;
+                    // TODO: it would be better to return a 404 but for now this is fine
+                    assert!(resp.status().is_server_error());
+                }
+
+                #[actix_web::test]
+                async fn test_delete_link() {
+                    let Some((pool, _container)) = setup_test_db().await else {
+                        return;
+                    };
+                    let test_uuid = Uuid::new_v4();
+                    let test_link = Link {
+                        uuid: test_uuid.to_string(),
+                        destination: "https://example.com/calendar.ics".to_string(),
+                    };
+
+                    Link::create(test_link, web::Data::new(pool.clone()))
+                        .await
+                        .expect("Failed to create test link");
+
+                    let result = Link::delete(test_uuid.to_string(), web::Data::new(pool.clone()))
+                        .await
+                        .expect("Failed to delete link");
+
+                    assert_eq!(result, 1);
+
+                    let link =
+                        Link::find_by_uuid(test_uuid.to_string(), web::Data::new(pool.clone()))
+                            .await;
+                    assert!(link.is_err());
+                }
+
+                #[actix_web::test]
+                async fn test_delete_process() {
+                    let Some((pool, _container)) = setup_test_db().await else {
+                        return;
+                    };
+                    let test_uuid = Uuid::new_v4();
+                    let test_link = Link {
+                        uuid: test_uuid.to_string(),
+                        destination: "https://example.com/calendar.ics".to_string(),
+                    };
+
+                    Link::create(test_link, web::Data::new(pool.clone()))
+                        .await
+                        .expect("Failed to create test link");
+
+                    let app = test::init_service(
+                        App::new()
+                            .app_data(web::Data::new(pool.clone()))
+                            .configure(attach_routes)
+                            .configure(attach_templates)
+                            .app_data(web::Data::new(Config {
+                                root: "http://localhost:8080".to_string(),
+                            })),
+                    )
+                    .await;
+
+                    let req = test::TestRequest::get()
+                        .uri(&format!("/delete_process?uuid={}", test_uuid))
+                        .to_request();
+
+                    let resp = test::call_service(&app, req).await;
+                    assert!(resp.status().is_success());
+
+                    let link =
+                        Link::find_by_uuid(test_uuid.to_string(), web::Data::new(pool.clone()))
+                            .await;
+                    assert!(link.is_err());
+                }
+
+                #[actix_web::test]
+                async fn test_proxy_request() {
+                    let Some((pool, _container)) = setup_test_db().await else {
+                        return;
+                    };
+
+                    // Create a mock server
+                    let mut mock_server = mockito::Server::new_async().await;
+                    let calendar_data = "BEGIN:VCALENDAR\nEND:VCALENDAR";
+                    let mock = mock_server
+                        .mock("GET", "/calendar.ics")
+                        .with_status(200)
+                        .with_header("content-type", "text/calendar")
+                        .with_body(calendar_data)
+                        .create();
+
+                    let test_uuid = Uuid::new_v4().to_string();
+                    let test_link = Link {
+                        uuid: test_uuid.clone(),
+                        destination: format!("{}/calendar.ics", mock_server.url()),
+                    };
+
+                    Link::create(test_link, web::Data::new(pool.clone()))
+                        .await
+                        .expect("Failed to create test link");
+
+                    let app = test::init_service(
+                        App::new()
+                            .app_data(web::Data::new(pool.clone()))
+                            .route("/{id}/events.ics", web::get().to(make_ics_request)),
+                    )
+                    .await;
+
+                    let req = test::TestRequest::get()
+                        .uri(&format!("/{}/events.ics", test_uuid))
+                        .to_request();
+
+                    let resp = test::call_service(&app, req).await;
+                    assert!(resp.status().is_success());
+
+                    let body = test::read_body(resp).await;
+                    assert_eq!(body, calendar_data);
+                    mock.assert();
+                }
+            }
         };
-
-        Link::create(test_link, web::Data::new(pool.clone()))
-            .await
-            .expect("Failed to create test link");
-
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(pool.clone()))
-                .configure(attach_routes),
-        )
-        .await;
-
-        let req = test::TestRequest::get()
-            .uri(&format!("/{}/events.ics", test_uuid))
-            .to_request();
-
-        let resp = test::call_service(&app, req).await;
-        assert!(resp.status().is_server_error());
     }
 
-    #[actix_web::test]
-    async fn test_edit_page() {
-        let pool = setup_test_db().await;
-        let test_uuid = Uuid::new_v4();
-        let destination = "http://calendar.example/".to_string();
-        let test_link = Link {
-            uuid: test_uuid.to_string(),
-            destination: destination.clone(),
-        };
-
-        Link::create(test_link, web::Data::new(pool.clone()))
-            .await
-            .expect("Failed to create test link");
-
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(pool.clone()))
-                .configure(attach_templates)
-                .configure(attach_routes)
-                .app_data(web::Data::new(Config {
-                    root: "http://localhost:8080".to_string(),
-                })),
-        )
-        .await;
-
-        let req = test::TestRequest::get()
-            .uri(&format!("/edit?uuid={}", test_uuid))
-            .to_request();
-
-        let resp = test::call_service(&app, req).await;
-        assert!(resp.status().is_success());
-        let body = test::read_body(resp).await;
-        let body_content = String::from_utf8(body.to_vec()).unwrap();
-        let encoded_destination_url = html_escape::encode_safe(destination.as_str());
-        assert!(body_content.contains(encoded_destination_url.to_string().as_str()));
-    }
-
-    #[actix_web::test]
-    async fn test_index_process_create() {
-        let pool = setup_test_db().await;
-
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(pool.clone()))
-                .configure(attach_routes)
-                .configure(attach_templates)
-                .app_data(web::Data::new(Config {
-                    root: "http://localhost:8080".to_string(),
-                })),
-        )
-        .await;
-
-        let req = test::TestRequest::get()
-            .uri("/index_process?create=1&link=https://example.com/calendar.ics")
-            .to_request();
-
-        let resp = test::call_service(&app, req).await;
-        assert!(resp.status().is_success());
-    }
-
-    #[actix_web::test]
-    async fn test_edit_process() {
-        let pool = setup_test_db().await;
-        let test_uuid = Uuid::new_v4();
-        let test_link = Link {
-            uuid: test_uuid.to_string(),
-            destination: "https://example.com/calendar.ics".to_string(),
-        };
-
-        Link::create(test_link, web::Data::new(pool.clone()))
-            .await
-            .expect("Failed to create test link");
-
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(pool.clone()))
-                .configure(attach_routes)
-                .configure(attach_templates)
-                .app_data(web::Data::new(Config {
-                    root: "http://localhost:8080".to_string(),
-                })),
-        )
-        .await;
-
-        let req = test::TestRequest::get()
-            .uri(&format!(
-                "/edit_process?uuid={}&link=https://example.com/new.ics",
-                test_uuid
-            ))
-            .to_request();
-
-        let resp = test::call_service(&app, req).await;
-        assert!(resp.status().is_success());
-    }
-
-    #[actix_web::test]
-    async fn test_edit_missing_uuid() {
-        let pool = setup_test_db().await;
-        let test_uuid = Uuid::new_v4();
-
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(pool.clone()))
-                .configure(attach_routes)
-                .configure(attach_templates)
-                .app_data(web::Data::new(Config {
-                    root: "http://localhost:8080".to_string(),
-                })),
-        )
-        .await;
-
-        let req = test::TestRequest::get()
-            .uri(&format!("/edit?uuid={}", test_uuid))
-            .to_request();
-
-        let resp = test::call_service(&app, req).await;
-        // TODO: it would be better to return a 404 but for now this is fine
-        assert!(resp.status().is_server_error());
-    }
-
-    #[actix_web::test]
-    async fn test_delete_link() {
-        let pool = setup_test_db().await;
-        let test_uuid = Uuid::new_v4();
-        let test_link = Link {
-            uuid: test_uuid.to_string(),
-            destination: "https://example.com/calendar.ics".to_string(),
-        };
-
-        Link::create(test_link, web::Data::new(pool.clone()))
-            .await
-            .expect("Failed to create test link");
-
-        let result = Link::delete(test_uuid.to_string(), web::Data::new(pool.clone()))
-            .await
-            .expect("Failed to delete link");
-
-        assert_eq!(result, 1);
-
-        let link = Link::find_by_uuid(test_uuid.to_string(), web::Data::new(pool.clone())).await;
-        assert!(link.is_err());
-    }
-
-    #[actix_web::test]
-    async fn test_delete_process() {
-        let pool = setup_test_db().await;
-        let test_uuid = Uuid::new_v4();
-        let test_link = Link {
-            uuid: test_uuid.to_string(),
-            destination: "https://example.com/calendar.ics".to_string(),
-        };
-
-        Link::create(test_link, web::Data::new(pool.clone()))
-            .await
-            .expect("Failed to create test link");
-
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(pool.clone()))
-                .configure(attach_routes)
-                .configure(attach_templates)
-                .app_data(web::Data::new(Config {
-                    root: "http://localhost:8080".to_string(),
-                })),
-        )
-        .await;
-
-        let req = test::TestRequest::get()
-            .uri(&format!("/delete_process?uuid={}", test_uuid))
-            .to_request();
-
-        let resp = test::call_service(&app, req).await;
-        assert!(resp.status().is_success());
-
-        let link = Link::find_by_uuid(test_uuid.to_string(), web::Data::new(pool.clone())).await;
-        assert!(link.is_err());
-    }
-
-    #[actix_web::test]
-    async fn test_proxy_request() {
-        let pool = setup_test_db().await;
-
-        // Create a mock server
-        let mut mock_server = mockito::Server::new_async().await;
-        let calendar_data = "BEGIN:VCALENDAR\nEND:VCALENDAR";
-        let mock = mock_server
-            .mock("GET", "/calendar.ics")
-            .with_status(200)
-            .with_header("content-type", "text/calendar")
-            .with_body(calendar_data)
-            .create();
-
-        let test_uuid = Uuid::new_v4().to_string();
-        let test_link = Link {
-            uuid: test_uuid.clone(),
-            destination: format!("{}/calendar.ics", mock_server.url()),
-        };
-
-        Link::create(test_link, web::Data::new(pool.clone()))
-            .await
-            .expect("Failed to create test link");
-
-        let app = test::init_service(
-            App::new()
-                .app_data(web::Data::new(pool.clone()))
-                .route("/{id}/events.ics", web::get().to(make_ics_request)),
-        )
-        .await;
-
-        let req = test::TestRequest::get()
-            .uri(&format!("/{}/events.ics", test_uuid))
-            .to_request();
-
-        let resp = test::call_service(&app, req).await;
-        assert!(resp.status().is_success());
-
-        let body = test::read_body(resp).await;
-        assert_eq!(body, calendar_data);
-        mock.assert();
-    }
+    backend_tests!(sqlite, setup_sqlite);
+    backend_tests!(postgres, setup_postgres);
 }
