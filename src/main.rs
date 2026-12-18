@@ -472,58 +472,51 @@ mod tests {
         pool
     }
 
-    async fn setup_sqlite() -> Option<Pool<Any>> {
+    type TestDatabase = (Pool<Any>, Option<PostgresServer>);
+
+    async fn setup_sqlite() -> Option<TestDatabase> {
         sqlx::any::install_default_drivers();
         let pool = sqlx::any::AnyPoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
             .expect("Failed to create test database");
-        Some(migrated(pool).await)
+        Some((migrated(pool).await, None))
     }
 
     struct PostgresServer {
-        // kept alive for the whole test run; the container is reaped when the process exits
         _container: testcontainers_modules::testcontainers::ContainerAsync<Postgres>,
         url: String,
     }
 
-    static POSTGRES: std::sync::OnceLock<Option<PostgresServer>> = std::sync::OnceLock::new();
-
-    // Start one container per test run, on a dedicated runtime so it outlives the per-test runtimes.
-    fn postgres_server() -> Option<&'static PostgresServer> {
-        POSTGRES
-            .get_or_init(|| {
-                std::thread::spawn(|| {
-                    tokio::runtime::Runtime::new().unwrap().block_on(async {
-                        let container = match Postgres::default().start().await {
-                            Ok(c) => c,
-                            Err(e) => {
-                                eprintln!(
-                                    "SKIPPING postgres tests, could not start container: {e}"
-                                );
-                                return None;
-                            }
-                        };
-                        let host = container.get_host().await.ok()?;
-                        let port = container.get_host_port_ipv4(5432).await.ok()?;
-                        let url = format!("postgres://postgres:postgres@{host}:{port}");
-                        Some(PostgresServer {
-                            _container: container,
-                            url,
-                        })
-                    })
-                })
-                .join()
-                .unwrap()
-            })
-            .as_ref()
+    async fn postgres_server() -> PostgresServer {
+        let container = Postgres::default()
+            .start()
+            .await
+            .expect("Failed to start postgres container");
+        let host = container
+            .get_host()
+            .await
+            .expect("Failed to get postgres host");
+        let port = container
+            .get_host_port_ipv4(5432)
+            .await
+            .expect("Failed to get postgres port");
+        let url = format!("postgres://postgres:postgres@{host}:{port}");
+        PostgresServer {
+            _container: container,
+            url,
+        }
     }
 
     // Each test gets its own database so tests stay isolated.
-    async fn setup_postgres() -> Option<Pool<Any>> {
+    async fn setup_postgres() -> Option<TestDatabase> {
+        if std::env::var("SKIP_POSTGRES_TESTS").as_deref() == Ok("1") {
+            eprintln!("SKIPPING postgres test: SKIP_POSTGRES_TESTS=1");
+            return None;
+        }
         sqlx::any::install_default_drivers();
-        let server = postgres_server()?;
+        let server = postgres_server().await;
         let db = format!("test_{}", Uuid::new_v4().simple());
         let admin = AnyPool::connect(&format!("{}/postgres", server.url))
             .await
@@ -535,7 +528,7 @@ mod tests {
         let pool = AnyPool::connect(&format!("{}/{db}", server.url))
             .await
             .expect("Failed to connect to test database");
-        Some(migrated(pool).await)
+        Some((migrated(pool).await, Some(server)))
     }
 
     macro_rules! backend_tests {
@@ -543,13 +536,13 @@ mod tests {
             mod $name {
                 use super::*;
 
-                async fn setup_test_db() -> Option<Pool<Any>> {
+                async fn setup_test_db() -> Option<TestDatabase> {
                     $setup().await
                 }
 
                 #[actix_web::test]
                 async fn test_make_ics_request_destination_does_not_exist() {
-                    let Some(pool) = setup_test_db().await else {
+                    let Some((pool, _container)) = setup_test_db().await else {
                         return;
                     };
 
@@ -580,7 +573,7 @@ mod tests {
 
                 #[actix_web::test]
                 async fn test_edit_page() {
-                    let Some(pool) = setup_test_db().await else {
+                    let Some((pool, _container)) = setup_test_db().await else {
                         return;
                     };
                     let test_uuid = Uuid::new_v4();
@@ -619,7 +612,7 @@ mod tests {
 
                 #[actix_web::test]
                 async fn test_index_process_create() {
-                    let Some(pool) = setup_test_db().await else {
+                    let Some((pool, _container)) = setup_test_db().await else {
                         return;
                     };
 
@@ -644,7 +637,7 @@ mod tests {
 
                 #[actix_web::test]
                 async fn test_edit_process() {
-                    let Some(pool) = setup_test_db().await else {
+                    let Some((pool, _container)) = setup_test_db().await else {
                         return;
                     };
                     let test_uuid = Uuid::new_v4();
@@ -681,7 +674,7 @@ mod tests {
 
                 #[actix_web::test]
                 async fn test_edit_missing_uuid() {
-                    let Some(pool) = setup_test_db().await else {
+                    let Some((pool, _container)) = setup_test_db().await else {
                         return;
                     };
                     let test_uuid = Uuid::new_v4();
@@ -708,7 +701,7 @@ mod tests {
 
                 #[actix_web::test]
                 async fn test_delete_link() {
-                    let Some(pool) = setup_test_db().await else {
+                    let Some((pool, _container)) = setup_test_db().await else {
                         return;
                     };
                     let test_uuid = Uuid::new_v4();
@@ -735,7 +728,7 @@ mod tests {
 
                 #[actix_web::test]
                 async fn test_delete_process() {
-                    let Some(pool) = setup_test_db().await else {
+                    let Some((pool, _container)) = setup_test_db().await else {
                         return;
                     };
                     let test_uuid = Uuid::new_v4();
@@ -774,7 +767,7 @@ mod tests {
 
                 #[actix_web::test]
                 async fn test_proxy_request() {
-                    let Some(pool) = setup_test_db().await else {
+                    let Some((pool, _container)) = setup_test_db().await else {
                         return;
                     };
 
